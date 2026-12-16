@@ -1,10 +1,12 @@
 """Eisenhower 5 + IA — tareas masivas, etiquetas, Kanban y completadas."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
+import requests
 import streamlit as st
 
 from task_parser import ZONES, extract_tasks, new_task, normalize_import, parse_tags, proposed_subtasks
@@ -109,8 +111,94 @@ CSS = """
 """
 st.html(CSS)
 
+# ---------- Guardado compartido en Supabase ----------
+# Configura en Streamlit Cloud (Settings → Secrets):
+#   SUPABASE_URL = "https://xxxx.supabase.co"
+#   SUPABASE_KEY = "eyJ..."   (clave anon public)
+# Sin esos secretos la app funciona como antes: solo durante la sesión.
+def _secret(name: str, default: str = "") -> str:
+    try:
+        return str(st.secrets.get(name, default) or default)
+    except Exception:
+        return default
+
+
+SB_URL = _secret("SUPABASE_URL").rstrip("/")
+SB_KEY = _secret("SUPABASE_KEY")
+BOARD_ID = _secret("BOARD_ID", "principal")
+CLOUD = bool(SB_URL and SB_KEY)
+
+
+def _empty_board() -> dict:
+    return {zone: [] for zone in ALL_ZONES}
+
+
+def _normalize_board(raw) -> dict:
+    board = _empty_board()
+    if isinstance(raw, dict):
+        for zone in ALL_ZONES:
+            items = raw.get(zone)
+            if isinstance(items, list):
+                board[zone] = [t for t in items if isinstance(t, dict) and t.get("id")]
+    return board
+
+
+def _fingerprint(board: dict) -> str:
+    return hashlib.md5(json.dumps(board, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _sb_headers() -> dict:
+    return {"apikey": SB_KEY, "Authorization": f"Bearer {SB_KEY}", "Content-Type": "application/json"}
+
+
+def cloud_pull() -> None:
+    """Trae el tablero guardado si alguien lo cambió desde la última vez."""
+    resp = requests.get(f"{SB_URL}/rest/v1/eisenhower", params={"id": f"eq.{BOARD_ID}", "select": "data"},
+                        headers=_sb_headers(), timeout=8)
+    resp.raise_for_status()
+    rows = resp.json()
+    if rows:
+        data = rows[0].get("data") or {}
+        version = int(data.get("version", 0))
+        if version != st.session_state.get("cloud_version") or st.session_state.get("saved_fp") is None:
+            st.session_state.board = _normalize_board(data.get("board"))
+            st.session_state.cloud_version = version
+    else:
+        st.session_state.cloud_version = 0
+    st.session_state.saved_fp = _fingerprint(st.session_state.board)
+
+
+def cloud_push() -> None:
+    """Guarda el tablero completo como una sola fila."""
+    version = int(st.session_state.get("cloud_version") or 0) + 1
+    payload = {"id": BOARD_ID, "data": {"board": st.session_state.board, "version": version},
+               "updated_at": datetime.now(timezone.utc).isoformat()}
+    resp = requests.post(f"{SB_URL}/rest/v1/eisenhower", json=payload, timeout=8,
+                         headers={**_sb_headers(), "Prefer": "resolution=merge-duplicates,return=minimal"})
+    resp.raise_for_status()
+    st.session_state.cloud_version = version
+    st.session_state.saved_fp = _fingerprint(st.session_state.board)
+
+
+def cloud_sync(pull: bool = True) -> None:
+    """Si hay cambios locales sin guardar los sube; si no, trae lo último de la nube."""
+    if not CLOUD:
+        return
+    try:
+        pending = (st.session_state.get("saved_fp") is not None
+                   and _fingerprint(st.session_state.board) != st.session_state.saved_fp)
+        if pending:
+            cloud_push()
+        elif pull:
+            cloud_pull()
+        st.session_state.cloud_error = ""
+    except Exception as exc:  # la app sigue funcionando aunque la nube falle
+        st.session_state.cloud_error = str(exc)
+
+
 if "board" not in st.session_state:
-    st.session_state.board = {zone: [] for zone in ALL_ZONES}
+    st.session_state.board = _empty_board()
+cloud_sync()
 if "bulk_input" not in st.session_state:
     st.session_state.bulk_input = ""
 if "flash" not in st.session_state:
@@ -265,7 +353,15 @@ st.caption("Pega tareas en bloque · Etiquétalas · Muévelas entre cinco zonas
 
 with st.sidebar:
     st.header("💾 Guardar y recuperar")
-    st.caption("Tus cambios viven en esta sesión. Descarga un JSON para no perderlos entre visitas.")
+    if CLOUD and not st.session_state.get("cloud_error"):
+        st.success("Guardado en la nube. Quien abra este enlace ve el mismo tablero.")
+        if st.button("🔄 Traer lo último", use_container_width=True):
+            st.rerun()
+    elif CLOUD:
+        st.error(f"No se pudo conectar con la nube: {st.session_state.cloud_error}")
+    else:
+        st.caption("Tus cambios viven en esta sesión. Configura SUPABASE_URL y SUPABASE_KEY en Secrets "
+                   "para guardarlos y compartirlos, o descarga un JSON.")
     snapshot = []
     for zone, rows in st.session_state.board.items():
         for task in rows:
@@ -432,4 +528,8 @@ else:
                 st.rerun()
 
 st.caption("Los mini tags son notas cortas; no mueven tareas. La zona decide dónde aparece cada tarjeta. "
-           "Los datos se guardan durante la sesión; usa el JSON de la barra lateral para conservarlos.")
+           + ("Cada cambio se guarda en la nube y lo ve cualquiera con el enlace."
+              if CLOUD else "Los datos se guardan durante la sesión; usa el JSON de la barra lateral para conservarlos."))
+
+# Guarda cambios hechos durante esta ejecución (los de botones con st.rerun se guardan al inicio de la siguiente)
+cloud_sync(pull=False)
