@@ -26,6 +26,9 @@ def new_task(
     zone: str = "Sin clasificar",
     notes: str = "",
     tags: list[str] | None = None,
+    owner: str = "",
+    due: str = "",
+    project: str = "",
 ) -> dict:
     return {
         "id": uuid.uuid4().hex,
@@ -36,6 +39,10 @@ def new_task(
         "completed": False,
         "completed_at": "",
         "last_zone": "Sin clasificar",
+        "owner": owner.strip(),
+        "project": project.strip(),
+        "due": due.strip(),
+        "followups": [],
     }
 
 
@@ -118,5 +125,14 @@ def normalize_import(payload: object) -> list[dict]:
         task["completed_at"] = str(row.get("completed_at") or "")
         last = row.get("last_zone", zone)
         task["last_zone"] = last if last in ZONES else zone
+        task["owner"] = str(row.get("owner") or "").strip()[:60]
+        task["project"] = str(row.get("project") or "").strip()[:60]
+        due = str(row.get("due") or "").strip()
+        task["due"] = due if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due) else ""
+        raw_fu = row.get("followups", [])
+        task["followups"] = [
+            {"date": str(f.get("date", ""))[:16], "text": str(f.get("text", "")).strip()}
+            for f in raw_fu if isinstance(f, dict) and str(f.get("text", "")).strip()
+        ][:200] if isinstance(raw_fu, list) else []
         out.append(task)
     return out
